@@ -1,45 +1,102 @@
-# XP recovery patcher
+# XP-era Sony VAIO recovery — the RESTOR toolchain
 
-Unlock a Sony VAIO **PCG-SRX7** (Windows XP-era) recovery CD by patching **your own**
-original disc image. No Sony binaries ship here — the tool patches the files already in
-your image. Source images used for this project came from the [Internet Archive](https://archive.org/details/pcg-srx7-recovery-cds). For now,
-this tool and restore is only intended to work on a similar Vaio computer.
+**Our approach changed.** Instead of patching Sony's recovery software (INSTALL4,
+`recovery.exe`, Sony's `RESTORER`/BLITTER) to sneak past its model checks, we wrote
+**our own recovery stack** and use only the *original Sony recovery image files*
+(`SONY.IMG` + `SONY.I01…I99` parts) as input. Nothing of Sony's locked boot/installer
+software is involved at restore time — so there are no model checks to bypass, no
+per-build byte patches to break, and no Sony binaries ship in this repository.
 
-```sh
-pip install pycdlib          # one-time; the only dependency
+The result is a bootable **RESTOR-CD** that takes any compatible PC from blank disk
+to restored Sony Windows XP image:
 
-# System Recovery CD1  (patches INSTALL4.EXE + recovery.exe, swaps in the lock-free RESTORER.EXE)
-python3 XP/patch_recovery_iso.py  cd1_original.iso  cd1_unlocked.iso
-
-# Application Restore CD  (adds APPRUN.EXE, rewrites AUTORUN.INF; SONY.PAC verbatim)
-python3 XP/patch_recovery_iso.py  apprestore_original.iso  apprestore_unlocked.iso
+```
+your original Sony recovery image  ──►  RESTOR-CD (ours)  ──►  restored, bootable XP
 ```
 
-The tool **auto-detects** the disc type and the image's sector format, and writes the
-patched image in the same format.
+## Quick start
 
-## Contents
+1. Get the recovery image parts from your Sony XP-era recovery discs — the
+   `SONY.IMG` / `SONY.I01` … files (usually on System Recovery CD1, in a folder
+   like `IMG/`; ISO extraction tools like 7-Zip work, or see
+   [`restor/tools/mkrestoremedia.py`](restor/tools/mkrestoremedia.py) which also
+   reads ISOs directly).
+2. Burn or mount [`restor/RESTORCD.ISO`](restor/RESTORCD.ISO) (a small FreeDOS
+   boot CD) and boot the target machine from it.
+3. The **SVRP RESTOR-CD menu** appears (braille SONY/VAIO splash → menu):
+   - `1  Begin recovery` — finds the image on your media, probes it, partitions
+     and formats the target disk automatically (NTFS images get an in-DOS NTFS
+     format via MKENTFS), restores, then prompts for a reboot.
+   - `2  Partition and format`, `3  Show partition table`, `5  Boot from disk`,
+     `6  Quit to DOS` round out the menu.
+4. Or drive it from the command line at the DOS prompt:
+   `restorer <disk:partition> <image-path>` (e.g. `restorer 1:2 D:\SONY.IMG`).
 
-- `patch_recovery_iso.py` — the patcher (self-contained; includes the 2352 EDC/ECC codec).
-- `APPRUN.EXE` — launcher added to the Application Restore CD; it patches the installed
-  `InstExec.exe` + `bin\kcap.exe` on C: at application-restore time.
-- `RESTORER.EXE` — the lock-free image restorer swapped into System Recovery CD1.
+If the image set is bigger than your target media, repackage it first:
 
-(Both binaries are referenced automatically; override with `--restorer` / `--apprun`.)
+```sh
+python3 restor/tools/mkrestoremedia.py /path/to/parts-or-disc.iso -m cd     # 700 MB discs
+python3 restor/tools/mkrestoremedia.py /path/to/parts-or-disc.iso -m dvd    # 4.7 GB discs
+python3 restor/tools/mkrestoremedia.py /path/to/parts-or-disc.iso -m thumb  # one big ISO
+```
 
-## What it patches
+Multi-disc sets keep Sony's own part-chain (`SONY.IMG → .I01 → .I02 …`) and the
+RESTOR-CD walks them with disc-change prompts, exactly like the original media.
 
-| Disc | Change |
-|------|--------|
-| System Recovery CD1 | `INSTALL4.EXE` `@0x243c` `74`→`EB` (boot model screen); `recovery.exe` `@0x14b0` → `mov eax,1; ret` (VSRU gate); `RESTORER.EXE` → lock-free build, zero-padded to the original size so El Torito boot and the rest stay byte-identical |
-| Application Restore CD | add `APPRUN.EXE`, `AUTORUN.INF` → `OPEN=APPRUN.EXE`; `SONY.PAC` verbatim |
+## Supported images
 
-## Formats & options
+Tested end-to-end (blank disk → partition → format → restore → boot):
 
-- **Input/output**: `2048`-byte ISO9660 (`.iso`) or raw Mode-1/`2352` dump (`.bin`); matched
-  automatically, override with `--format 2048|2352`. For 2352, touched sectors get fresh
-  EDC + Reed-Solomon ECC; a raw-2352 App CD re-encodes the whole image (~1–2 min), CD1 only
-  the few patched sectors.
-- `--no-recovery` / `--no-restorer` — skip those CD1 steps.
-- The tool verifies the expected original bytes before patching (refuses a different build),
-  is idempotent, and re-reads the output to confirm.
+| Image | Volume | Result |
+|---|---|---|
+| **PCG-SRX7** System Recovery (FAT32) | 4.3 GB | restore byte-exact; boots to XP kernel on real VAIO hardware (QEMU hits Sony's own driver gap — see below) |
+| **PCG-BZ series / bz570n** (NTFS) | 18.8 GB | restore byte-exact; **boots to the XP welcome screen, in VM and on hardware** |
+
+More XP-era image sets to come. The restorer is model-agnostic by construction: it
+reads the image's own geometry and never consults BIOS/DMI identity.
+
+## What's in this directory
+
+```
+restor/RESTORCD.ISO      prebuilt bootable recovery CD (the thing to burn)
+restor/restorer/         RESTORER: C sources (16-bit real-mode DOS + portable core),
+                         SVRP MBR source, vendored miniz, build_rm.sh, prebuilt EXE
+restor/mkentfs/          MKENTFS: in-DOS NTFS 1.x formatter (source + prebuilt EXE)
+restor/cd/               RESTOR-CD assembly: build_cd.sh + FreeDOS vendor files
+restor/tools/            mkrestoremedia.py — image-set → CD/DVD/thumbdrive ISOs
+patch_recovery_iso.py    LEGACY disc patcher (see below)
+APPRUN.EXE               LEGACY Application-Restore CD launcher
+RESTORER.EXE             the same lock-free restorer, for the legacy patcher flow
+```
+
+Build from source: Open Watcom 1.9 (not the 2.0 beta) — `restor/restorer/build_rm.sh`,
+`restor/mkentfs` + `restor/cd/build_cd.sh` for the CD. RESTORER is extender-free real
+mode: the same .EXE runs identically under QEMU/SeaBIOS and on period hardware.
+
+## Design notes
+
+- **Container cracked:** Sony's `TCJN` part format is one continuous zlib stream cut
+  at arbitrary offsets, each part carrying a 0x200 header (cumulative-offset chain,
+  per-part length, `~CRC32` integrity fields). The decompressed stream is flat volume
+  metadata + cluster records scattered to their recorded cluster numbers — the
+  restorer streams it with a 32 KiB window, so it runs in real-mode DOS on any machine.
+- **No NTFS driver needed:** restore is raw block I/O (INT 13h EDD); the image's own
+  MFT run lists drive the scatter. `MKENTFS` pre-formats NTFS 1.x volumes the same way.
+- **VM caveat (FAT32 images):** the SRX7 image's CriticalDeviceDatabase predates
+  class-code IDE binding, so a QEMU virtual disk gets no port driver attached and XP
+  bugchecks `0x7B` — a limitation of the *image*, not the restore (the volume is
+  byte-exact and boots on the hardware it was staged for). NTFS images boot fine in VMs.
+
+## Legacy: the disc-patching approach
+
+`patch_recovery_iso.py` still works for PCG-SRX7 System Recovery CD1 / Application
+Restore CD: it patches Sony's `INSTALL4.EXE` + `recovery.exe` gates in place and swaps
+our `RESTORER.EXE` into the disc size-neutrally, preserving the original boot flow.
+Use it if you specifically want the *original Sony discs, unlocked*; use the RESTOR
+toolchain above for everything else (any machine, any supported image, no Sony
+installer stack involved).
+
+```sh
+pip install pycdlib
+python3 patch_recovery_iso.py cd1_original.iso cd1_unlocked.iso
+```

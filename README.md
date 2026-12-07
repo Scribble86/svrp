@@ -4,31 +4,38 @@
 ![GitHub issues](https://img.shields.io/github/issues/vir0z4/svrp)
 ![GitHub](https://img.shields.io/github/license/vir0z4/svrp)
 
-SVRP patches Sony VAIO recovery media **to bypass Sony's model checks**, so a recovery can run
-on a VAIO other than the exact unit it was made for. This repository has two parts:
+SVRP unlocks Sony VAIO recoveries so they can run on a VAIO other than the exact unit
+they were made for. For Vista/7/8 that means **patching the media to bypass Sony's
+model checks**; for XP-era recoveries we took a different route — **our own recovery
+stack that uses only the original Sony image files**. This repository has two parts:
 
 - **[Vista / 7 / 8 patcher](Vista_Win7/)** — the original SVRP: a GUI/batch tool that patches
   split WIM (`.sny`) and application (`.mod`) files. Described below.
-- **[XP recovery patcher](XP/)** — a new, **early-development** tool for Windows XP-era recovery
-  discs. See the caveats directly below.
+- **[XP recovery toolchain](XP/)** — the RESTOR stack: a bootable recovery CD that restores
+  your original `SONY.IMG` recovery images on any compatible machine, plus media
+  repackaging tools (and a legacy disc patcher). See the notes directly below.
 
 ---
 
-## XP recovery patcher ([`XP/`](XP/)) — early development
+## XP recovery toolchain ([`XP/`](XP/))
 
-[`XP/`](XP/) contains a small cross-platform Python tool (`patch_recovery_iso.py`, requires
-[`pycdlib`](https://pypi.org/project/pycdlib/)) that takes an **original** XP-era recovery disc
-image and writes a patched copy that bypasses the boot-time and installer model/BIOS locks — it
-patches the files already in your image, so no Sony binaries are shipped. See
-**[XP/README.md](XP/README.md)** for usage.
+**New generalized approach:** instead of patching Sony's recovery software, SVRP now
+ships its **own lock-free recovery stack** — a bootable FreeDOS RESTOR-CD
+(`XP/restor/RESTORCD.ISO`) whose restorer takes the *original Sony recovery image
+files* (`SONY.IMG` + parts) and restores them onto any compatible machine: automatic
+partitioning, NTFS/FAT32 formatting, and byte-exact scatter-restore, driven by an
+interactive menu. A companion tool (`mkrestoremedia.py`) repackages an image set into
+CD / DVD / thumbdrive ISOs. Tested with **PCG-SRX7** and **bz570n** images; more are
+coming. See **[XP/README.md](XP/README.md)**.
 
-> **Status — early development, narrow support.**
-> - It currently unlocks recoveries for a **single machine model: the Sony VAIO PCG-SRX7**
->   (both its *System Recovery* CD and its *Application Restore* CD). Other models and eras are
->   not supported yet.
-> - The Sony recovery and installer read the machine's identity from VAIO **firmware (BIOS/DMI)**,
->   so an unlocked recovery **fully works only on genuine VAIO hardware**. On non-VAIO PCs — or in
->   a virtual machine — that firmware isn't present, so the recovery flow cannot complete.
+The legacy disc patcher (`XP/patch_recovery_iso.py`) is still available if you want
+the original Sony discs themselves unlocked (it patches the disc files in place; no
+Sony binaries ship here).
+
+> **Status.** The RESTOR toolchain is validated end-to-end in QEMU and on real VAIO
+> hardware (bz570n NTFS images boot to the XP welcome screen in VMs; SRX7 FAT32
+> restores are byte-exact but hit a Sony image driver gap when booted in a VM).
+> Vista/7/8 recoveries remain the domain of the [GUI patcher](Vista_Win7/).
 
 ---
 

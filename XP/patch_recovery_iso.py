@@ -30,8 +30,8 @@ Image formats handled for BOTH input and output (auto-matched):
 Requires: pycdlib  (pip install pycdlib)
 Bundled: RESTORER.EXE + APPRUN.EXE sit next to this script.
 
-Docs (in the repo): source/restorer/APPLICATION_RECOVERY_UNLOCK.md,
-source/restorer/XP_MODEL_LOCK_ANALYSIS.md
+Docs (in the repo): XP/README.md (toolchain overview), XP/restor/ (sources + prebuilt
+RESTOR-CD for the new no-patch restore route)
 """
 import argparse
 import io
