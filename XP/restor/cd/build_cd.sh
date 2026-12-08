@@ -63,6 +63,7 @@ fi
 # 2. boot floppy: vendor base (bootable FAT12 FreeDOS w/ kernel+command+fdisk+format),
 #    strip installer, add config/autoexec + CD stack + restorer.
 echo "== assembling boot floppy"
+mkdir -p "$HERE/boot"
 cp "$VENDOR/FD14BOOT.IMG" "$BOOTIMG"
 for f in SETUP.BAT FDAUTO.BAT FDCONFIG.SYS; do
   mdel -i "$BOOTIMG" "::/$f" 2>/dev/null || true
@@ -74,7 +75,7 @@ mcopy -i "$BOOTIMG" "$HERE/build_config.sys" ::/CONFIG.SYS
 mcopy -i "$BOOTIMG" "$HERE/build_autoexec.bat" ::/AUTOEXEC.BAT
 mcopy -i "$BOOTIMG" \
       "$VENDOR/HIMEMX.EXE" "$VENDOR/UDVD2.SYS" "$VENDOR/SHSUCDX.COM" \
-      "$VENDOR/COMMAND.COM" "$STAGE/RESTORER.EXE" "$STAGE/MKENTFS.EXE" "$STAGE/TESTIDE.EXE" ::/
+      "$VENDOR/COMMAND.COM" "$STAGE/RESTORER.EXE" "$STAGE/MKENTFS.EXE" ::/
 mlabel -i "$BOOTIMG" ::RESTOR_BOOT
 
 # 3. CD tree

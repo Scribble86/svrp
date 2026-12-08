@@ -945,10 +945,16 @@ static int sink_geom_ntfs(sink_t *s)
     memcpy(s->rec0copy, rec0, rs);
     mft_fixup(s->rec0copy, rs);
     s->n_mft = nrd_data(s->rec0copy, rs, "", s->r_mft, NTFS_MAXRUNS, &mft_real);
-    if (!s->n_mft || !mft_real || mft_real % s->CS) {
+    if (!s->n_mft || !mft_real) {
         msg(s->api, 215, 0, 0);
         return -1;
     }
+    /* The stream carries $MFT padded to whole clusters (its DATA runs do),
+     * but the on-volume real size need not be cluster-aligned (RS400:
+     * 25,835,520 B = 6307.5 clusters). bz570n happened to be exact, so the
+     * old %CS rejection never fired there. Round up instead of refusing. */
+    if (mft_real % s->CS)
+        mft_real = (mft_real / s->CS + 1u) * s->CS;
     for (i = 0; i < s->n_mft; i++)
         if (s->r_mft[i].lcn != 0xFFFFFFFFUL && s->r_mft[i].lcn + s->r_mft[i].len > mend)
             mend = s->r_mft[i].lcn + s->r_mft[i].len;
