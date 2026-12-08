@@ -18,6 +18,7 @@ accepts the result.
 usage:
   mkrestoremedia.py INPUT -m cd|dvd|thumb [-o OUTDIR] [--prefix NAME]
                         [--unlock] [--keep-parts] [--max-bytes N]
+                        [--floppy PATH] [--data-only]
 
   INPUT   directory containing SONY.IMG/SONY.I01... (or any BASE.IMG set),
           or an ISO file containing them (extracted with xorriso).
@@ -28,6 +29,14 @@ usage:
            needs to hold one big file)
   --unlock clear the BIOS-lock flag (+0x19) on every part header
   --keep-parts  leave the staged part files on disk (default: ISOs only)
+  --floppy PATH  boot floppy image to embed (default: auto-locate:
+                 cd/boot/FLOPPY.IMG, else extract BOOT/FLOPPY.IMG from the
+                 shipped RESTORCD.ISO next to the tool)
+  --data-only   plain data ISO (no boot stack; legacy behavior)
+
+By default the output ISOs are SELF-BOOTING recovery media: El Torito
+FreeDOS floppy (RESTORER/MKENTFS/fdisk/format stack) + payload under
+IMG/, which the restorer menu auto-finds (<drv>:\\IMG\\SONY.IMG).
 
 ISOs are written via xorriso (streaming; no multi-GB in-RAM ISO builds).
 
@@ -55,7 +64,7 @@ import zlib
 HDR = 0x200
 MEDIA = {'cd': 737_280_000, 'dvd': 4_469_664_000,
          'thumb': 4_000_000_000}     # thumb: per-PART cap, one ISO
-SLACK = 3_000_000                    # ISO9660 + filesystem overhead budget
+SLACK = 5_000_000                    # ISO9660 + boot stack + fs overhead
 
 def ncrc(b: bytes) -> int:
     return (~zlib.crc32(b)) & 0xFFFFFFFF
@@ -215,14 +224,52 @@ def resplit(parts, outdir, base, max_payload, unlock):
 
 # ---------------- ISO burn ----------------
 
-def burn_iso(staged_files, isopath, volid):
+def find_floppy():
+    """Locate the RESTOR boot floppy: build tree first, else the shipped
+    RESTORCD.ISO next to this tool (public layout) or under restor/out."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = os.environ.get('SVRP_FLOPPY')
+    if env:
+        return env if os.path.isfile(env) else None
+    img = os.path.join(here, '..', 'cd', 'boot', 'FLOPPY.IMG')
+    if os.path.isfile(img):
+        return os.path.abspath(img)
+    for iso in (os.path.join(here, '..', 'RESTORCD.ISO'),
+                os.path.join(here, '..', 'out', 'RESTORCD.ISO')):
+        if not os.path.isfile(iso):
+            continue
+        td = tempfile.mkdtemp(prefix='mkmm-fl-')
+        r = subprocess.run(['xorriso', '-osirrox', 'on', '-indev', iso,
+                            '-extract', '/BOOT/FLOPPY.IMG', td],
+                           capture_output=True, text=True)
+        f = os.path.join(td, 'BOOT', 'FLOPPY.IMG')
+        if r.returncode == 0 and os.path.isfile(f):
+            return f
+    return None
+
+
+def burn_iso(staged_files, isopath, volid, floppy=None):
     with tempfile.TemporaryDirectory(prefix='mkmm-') as td:
+        img = os.path.join(td, 'IMG')
+        os.makedirs(img)
         for src in staged_files:
-            shutil.copy(src, os.path.join(td, os.path.basename(src)))
-        r = subprocess.run(
-            ['xorriso', '-as', 'mkisofs', '-o', isopath, '-V', volid,
-             '-iso-level', '3', '-R', td],
-            capture_output=True, text=True)
+            shutil.copy(src, os.path.join(img, os.path.basename(src)))
+        args = ['xorriso', '-as', 'mkisofs', '-o', isopath, '-V', volid,
+                '-iso-level', '4', '-J', '-R']
+        if floppy:
+            boot = os.path.join(td, 'BOOT')
+            os.makedirs(boot)
+            shutil.copy(floppy, os.path.join(boot, 'FLOPPY.IMG'))
+            args += ['-b', 'BOOT/FLOPPY.IMG', '-c', 'BOOT/BOOTCAT.BIN',
+                     '-boot-load-size', '1']
+            readme = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  '..', 'README.md')
+            if os.path.isfile(readme):
+                docs = os.path.join(td, 'DOCS')
+                os.makedirs(docs)
+                shutil.copy(readme, os.path.join(docs, 'README.TXT'))
+        args += [td]
+        r = subprocess.run(args, capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit('error: xorriso mkisofs failed:\n%s' % r.stderr)
 
@@ -241,7 +288,19 @@ def main():
                     help='keep the re-split part files in the output dir')
     ap.add_argument('--max-bytes', type=int, default=None,
                     help='override per-part payload cap')
+    ap.add_argument('--floppy', default=None,
+                    help='boot floppy image to embed (default: auto-locate)')
+    ap.add_argument('--data-only', action='store_true',
+                    help='plain data ISO (no El Torito boot stack)')
     a = ap.parse_args()
+
+    floppy = None
+    if not a.data_only:
+        floppy = a.floppy or find_floppy()
+        if not floppy:
+            sys.exit('error: no boot floppy found (run cd/build_cd.sh, or '
+                     'RESTORCD.ISO must sit next to this tool, or pass '
+                     '--floppy PATH; use --data-only to skip booting)')
 
     tmp = tempfile.mkdtemp(prefix='mkmm-in-')
     try:
@@ -265,12 +324,13 @@ def main():
         prefix = (a.prefix or base).lower()
         if a.media == 'thumb':
             iso = os.path.join(a.outdir, prefix + '.iso')
-            burn_iso([p for p, _ in outs], iso, (base + '_REC')[:32].upper())
+            burn_iso([p for p, _ in outs], iso, (base + '_REC')[:32].upper(),
+                     floppy)
             print('wrote %s (%d B)' % (iso, os.path.getsize(iso)))
         else:
             for i, (p, n) in enumerate(outs):
                 iso = os.path.join(a.outdir, '%s_disc%02d.iso' % (prefix, i + 1))
-                burn_iso([p], iso, ('RECDISC%d' % (i + 1))[:32])
+                burn_iso([p], iso, ('RECDISC%d' % (i + 1))[:32], floppy)
                 print('wrote %s (%d B, payload %d B)'
                       % (iso, os.path.getsize(iso), n))
         if not a.keep_parts:
