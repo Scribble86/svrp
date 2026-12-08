@@ -26,3 +26,5 @@ XP/restor/cd/cdroot/
 XP/restor/cd/build_autoexec.bat
 XP/restor/cd/build_config.sys
 XP/restor/out/
+XP/restor/mkentfs/build_dos/
+XP/restor/restorer/build_rm/
