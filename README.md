@@ -25,8 +25,8 @@ ships its **own lock-free recovery stack** — a bootable FreeDOS RESTOR-CD
 files* (`SONY.IMG` + parts) and restores them onto any compatible machine: automatic
 partitioning, NTFS/FAT32 formatting, and byte-exact scatter-restore, driven by an
 interactive menu. A companion tool (`mkrestoremedia.py`) repackages an image set into
-CD / DVD / thumbdrive ISOs. Tested with **PCG-SRX7** and **bz570n** images; more are
-coming. See **[XP/README.md](XP/README.md)**.
+CD / DVD / thumbdrive ISOs. Tested with **PCG-SRX7**, **bz570n** and **PCV-RS400**
+images; more are coming. See **[XP/README.md](XP/README.md)**.
 
 The legacy disc patcher (`XP/patch_recovery_iso.py`) is still available if you want
 the original Sony discs themselves unlocked (it patches the disc files in place; no

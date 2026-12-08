@@ -51,6 +51,7 @@ Tested end-to-end (blank disk → partition → format → restore → boot):
 |---|---|---|
 | **PCG-SRX7** System Recovery (FAT32) | 4.3 GB | restore byte-exact; boots to XP kernel on real VAIO hardware (QEMU hits Sony's own driver gap — see below) |
 | **PCG-BZ series / bz570n** (NTFS) | 18.8 GB | restore byte-exact; **boots to the XP welcome screen, in VM and on hardware** |
+| **PCV-RS400 / RS410** (NTFS) | 5.5 GB | restore byte-exact with zero per-model changes; **boots to the XP welcome screen in VM** |
 
 More XP-era image sets to come. The restorer is model-agnostic by construction: it
 reads the image's own geometry and never consults BIOS/DMI identity.
