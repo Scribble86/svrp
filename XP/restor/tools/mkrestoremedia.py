@@ -81,12 +81,17 @@ def find_parts_dir(d):
             ents.setdefault(stem, []).append((ext, p, e))
     best = None
     for stem, lst in ents.items():
-        if any(ext == 'IMG' for ext, _, _ in lst):
-            best = (stem, lst)
-            break
+        if not any(ext == 'IMG' for ext, _, _ in lst):
+            continue
+        total = sum(os.path.getsize(p) for _, p, _ in lst)
+        if best is None or total > best[0]:
+            # Largest .IMG group wins: discs may carry several groups
+            # (SONY.* OS volume + RCVPRT.IMG recovery partition); the OS
+            # volume is the restore payload. (listdir order is arbitrary.)
+            best = (total, stem, lst)
     if not best:
         sys.exit(f'error: no BASE.IMG found in {d} (checked for SONY.IMG etc.)')
-    stem, lst = best
+    _, stem, lst = best
     lst.sort(key=lambda t: (t[0] != 'IMG', t[0]))
     ordered = [p for _, p, _ in lst]
     # sanity: contiguous I01.. chain
