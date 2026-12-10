@@ -273,6 +273,90 @@ def burn_iso(staged_files, isopath, volid, floppy=None):
         if r.returncode != 0:
             sys.exit('error: xorriso mkisofs failed:\n%s' % r.stderr)
 
+# ---------------- USB disk image (bus-independent boot) ----------------
+
+def find_mbr_code():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ('../restorer/mbr/svrpmbr.bin',            # public: XP/restor/tools
+                '../../srx7/restorer/mbr/svrpmbr.bin',    # private: restor/tools
+                '../../restorer/mbr/svrpmbr.bin'):
+        f = os.path.join(here, rel)
+        if os.path.isfile(f):
+            return f
+    return None
+
+
+def build_usb_image(parts, outpath, floppy_path, mbr_path, docs_readme=None):
+    """Raw MBR disk image: p1 = our FAT12 boot floppy (BPB re-patched for
+    LBA disk boot: media F8, 63/16 geometry fields, hidden=2048, drive=0x80
+    -- the FreeDOS bootstrap is EDD-aware, so all reads go INT13 LBA and the
+    media works on IDE, SATA/AHCI and USB identically), p2 = FAT32 holding
+    IMG/<parts> + DOCS. dd-able to any stick >= size."""
+    # Track-aligned starts (head 1, sector 1 under 16/63) so the FreeDOS
+    # kernel's partition sanity pass is happy: 63 = cyl0/h1/s1,
+    # 3087 = cyl3/h1/s1 (p1 spans 63..2942).
+    P1_LBA, P1_SECT = 63, 2880
+    P2_LBA = 3087
+    payload = sum(os.path.getsize(x) for x in parts)
+    p2_sect = int(payload * 1.02) // 512 + 40960
+    total = ((P2_LBA + p2_sect) * 512 + 4095) // 4096 * 4096
+
+    p1 = bytearray(open(floppy_path, 'rb').read())
+    if len(p1) != 1474560:
+        sys.exit('error: unexpected floppy size %d' % len(p1))
+    p1[0x15] = 0xF8
+    struct.pack_into('<H', p1, 0x18, 63)       # sectors/track
+    struct.pack_into('<H', p1, 0x1A, 16)       # heads
+    struct.pack_into('<I', p1, 0x1C, P1_LBA)   # hidden sectors = part LBA
+    struct.pack_into('<H', p1, 0x13, P1_SECT)  # total sectors (volume)
+    p1[0x24] = 0x80                            # physical drive number
+
+    mbr = bytearray(512)
+    code = open(mbr_path, 'rb').read(0x1BE)
+    mbr[:len(code)] = code
+
+    def chs(lba):
+        c = min(1023, lba // (16 * 63)); h = (lba // 63) % 16
+        s = lba % 63 + 1
+        return bytes([h, (s & 0x3F) | ((c >> 8) & 0xC0), c & 0xFF])
+
+    def ent(boot, typ, lba, sect):
+        return (bytes([boot]) + chs(lba) + bytes([typ]) +
+                chs(lba + sect - 1) + struct.pack('<II', lba, sect))
+
+    mbr[446:462] = ent(0x80, 0x01, P1_LBA, P1_SECT)
+    mbr[462:478] = ent(0x00, 0x0C, P2_LBA, p2_sect)
+    mbr[510:512] = b'\x55\xAA'
+
+    with open(outpath, 'wb') as f:
+        f.truncate(total)
+    with open(outpath, 'r+b') as f:
+        f.seek(0); f.write(mbr)
+        f.seek(P1_LBA * 512); f.write(p1)
+
+    off = P2_LBA * 512
+    spec = '%s@@%d' % (outpath, off)
+    r = subprocess.run(['mformat', '-i', spec, '-h', '16', '-s', '63',
+                        '-T', str(p2_sect), '-c', '8', '-F', '::'],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit('error: mformat failed:\n%s' % (r.stderr or r.stdout))
+    r = subprocess.run(['mmd', '-i', spec, '::/IMG'],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit('error: mmd failed: %s' % r.stderr)
+    for src in parts:
+        r = subprocess.run(['mcopy', '-o', '-i', spec, src, '::/IMG/'],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit('error: mcopy %s failed: %s' % (src, r.stderr))
+    if docs_readme and os.path.isfile(docs_readme):
+        subprocess.run(['mmd', '-i', spec, '::/DOCS'], capture_output=True)
+        subprocess.run(['mcopy', '-o', '-i', spec, docs_readme, '::/DOCS/README.TXT'],
+                       capture_output=True)
+    return total
+
+
 # ---------------- main ----------------
 
 def main():
@@ -292,6 +376,8 @@ def main():
                     help='boot floppy image to embed (default: auto-locate)')
     ap.add_argument('--data-only', action='store_true',
                     help='plain data ISO (no El Torito boot stack)')
+    ap.add_argument('--no-usb', action='store_true',
+                    help='thumb: skip the raw USB disk image output')
     a = ap.parse_args()
 
     floppy = None
@@ -327,6 +413,20 @@ def main():
             burn_iso([p for p, _ in outs], iso, (base + '_REC')[:32].upper(),
                      floppy)
             print('wrote %s (%d B)' % (iso, os.path.getsize(iso)))
+            if not a.no_usb and floppy:
+                mbrbin = find_mbr_code()
+                if not mbrbin:
+                    print('warning: svrpmbr.bin not found; skipping USB image '
+                          '(pass --no-usb to silence)')
+                else:
+                    usb = os.path.join(a.outdir, prefix + '.usb.img')
+                    here = os.path.dirname(os.path.abspath(__file__))
+                    total = build_usb_image([p for p, _ in outs], usb, floppy,
+                                            mbrbin,
+                                            os.path.join(here, '..', 'README.md'))
+                    print('wrote %s (%d B) -- dd to a stick >= %d GB; boots '
+                          'from IDE/SATA/USB (bus-independent LBA)'
+                          % (usb, total, (total + 999_000_000) // 1_000_000_000))
         else:
             for i, (p, n) in enumerate(outs):
                 iso = os.path.join(a.outdir, '%s_disc%02d.iso' % (prefix, i + 1))

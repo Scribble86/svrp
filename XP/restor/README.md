@@ -99,6 +99,43 @@ sections; `sony/*.dps` are plain-text diskpart layout scripts).
   the Sony/XP Welcome (OOBE) screen** — the image carries the `pci#cc_0101`
   CDD binding that srx7 lacks.
 
+## PCV-RZ46G — fourth model + USB-media path, verified 2026-12-10
+
+`~/Downloads/sony-vaio-pcv-rz46g/RDVD1.iso` (XP, 2008-era disc; C: =
+`SONY.IMG`+`.I01-.I03` NTFS 2.0 GB payload, plus `RCVPRT.IMG` group at the
+disc root).
+
+- Tool fixes found on this disc: `find_parts_dir` must pick the LARGEST
+  `.IMG` group (listdir order picked RCVPRT first); thumb output now also
+  emits a **raw USB disk image** (`<base>.usb.img`): MBR(svrpmbr) + p1 =
+  boot floppy with BPB re-patched for disk boot (media F8, 63/16,
+  hidden=part LBA, drive 0x80 — the FreeDOS bootstrap is EDD-aware, so all
+  reads are INT13 LBA: identical boot on IDE/SATA/USB) + p2 = FAT32 with
+  `IMG/` payload. Track-aligned partition starts (63, 3087) to keep the
+  FreeDOS kernel's partition sanity pass quiet.
+- Verified: USB image boots on SATA in QEMU, menu option 1 restores onto a
+  second blank SATA disk (`1:2` chain automatic), target-only restart boots
+  to the **Sony/XP OOBE screen**.
+- Media-vs-bus rule: the **`.usb.img`** works on any bus (IDE/SATA/USB —
+  all INT13 LBA, payload is a real DOS-partitioned disk). The **`.iso`**
+  requires the CD on the legacy IDE/ATAPI bus (UDVD2.SYS pokes IDE ports;
+  a SATA CD behind AHCI boots but never mounts -> "No SONY.IMG found").
+  On q35 VMs, attach the .usb.img as a SATA disk instead.
+
+### VM-config lessons (XP-era guests)
+
+- Use i440fx + IDE + `<pae/>` (vmctl template) for the BOOT phase. q35
+  BSODs XP with "BIOS not fully ACPI compliant" (HAL vs SeaBIOS-q35 DSDT),
+  and SATA needs an AHCI driver XP-era images lack.
+- SeaBIOS does not chain hd1->hd2: a blank first disk kills boot. Put media
+  first, or run the boot phase as a separate domain with the target alone.
+- libvirt cannot hot-unplug raw SATA disks: "remove boot disk" = destroy +
+  redefine without the media.
+- vmctl gained a per-disk bus parameter (4th tuple element: `(path,'disk',
+  'none','sata')`).
+- Win-Test's iTCO watchdog (`action='reset'`) is fine for Win7 guests;
+  gates omit it so hangs stay visible.
+
 ## Verified in QEMU (2026-12-02, SeaBIOS + QEMU 11.1.3)
 
 - Boots to FreeDOS prompt with banner; UDVD2 sees "QEMU DVD-ROM, PIO"; SHSUCDX mounts CD.

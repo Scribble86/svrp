@@ -54,8 +54,34 @@ static int has_lba_ext(unsigned drive)
     r.x.bx = 0x55AA;
     r.h.dl = (unsigned char)drive;
     int86(0x13, &r, &r);
-    /* EDD present iff CF=0 and BX flipped to 0xAA55 (don't gate on AH). */
-    lba_ext[idx] = (!r.x.cflag && r.x.bx == 0xAA55) ? 1 : 0;
+    if (!r.x.cflag && r.x.bx == 0xAA55) {
+        lba_ext[idx] = 1;
+        return 1;
+    }
+    /* AH=41 says no, but some BIOSes (SeaBIOS on non-IDE-mapped drives)
+     * still implement AH=42/43 for the drive without advertising it.
+     * Ask directly: one EDD read of LBA 0 into scratch.  This decides
+     * the whole transfer-path question, so a false negative here costs
+     * minutes of raw-taskfile timeouts on the wrong bus. */
+    {
+        static unsigned char dap[16], scratch[512];
+        struct SREGS ss;
+        dap[0] = 0x10; dap[1] = 0; dap[2] = 1; dap[3] = 0;
+        dap[4] = FP_OFF((void __far *)scratch);
+        dap[5] = FP_OFF((void __far *)scratch) >> 8;
+        dap[6] = FP_SEG((void __far *)scratch);
+        dap[7] = FP_SEG((void __far *)scratch) >> 8;
+        dap[8] = dap[9] = dap[10] = dap[11] = 0;
+        dap[12] = dap[13] = dap[14] = dap[15] = 0;
+        segread(&ss);
+        r.x.ax = 0x4200;
+        r.x.cx = 0;
+        r.x.si = FP_OFF((void __far *)dap);
+        ss.ds  = FP_SEG((void __far *)dap);
+        r.h.dl = (unsigned char)drive;
+        int86x(0x13, &r, &r, &ss);
+        lba_ext[idx] = r.x.cflag ? 0 : 1;
+    }
     return lba_ext[idx];
 }
 
@@ -499,20 +525,58 @@ static int xfer1_edd(int write, unsigned drive, unsigned long lba,
     }
 }
 
+/* Drive presence via INT13 AH=15 (disk change status) -- completely
+ * harmless to every device.  This must gate the raw-taskfile probe:
+ * poking ports for an ABSENT drive number hits whatever really sits on
+ * that bus (an ATAPI CD-ROM hosting the running system, in practice),
+ * and the probe can then "succeed" against it with catastrophic
+ * results (DMA attempts + SRST reset storms against the CD). */
+static int drive_present(unsigned drive)
+{
+    union REGS r;
+    struct SREGS s;
+    static unsigned char dcb;
+    static signed char pres[4] = { -2, -2, -2, -2 };
+    int di = (int)drive - 0x80;
+    if (di < 0 || di >= 4)
+        return 1;
+    if (pres[di] >= 0)
+        return pres[di];
+    segread(&s);
+    r.h.ah = 0x15;
+    r.x.dx = drive;
+    r.x.di = FP_OFF(&dcb);
+    s.es = FP_SEG(&dcb);
+    int86x(0x13, &r, &r, &s);
+    pres[di] = r.x.cflag ? 0 : 1;
+    return pres[di];
+}
+
 static int xfer1(int write, unsigned drive, unsigned long lba,
                  unsigned n, unsigned seg, unsigned off)
 {
     int di = (int)drive - 0x80;
-    if (di >= 0 && di < 4) {
+    /* Raw taskfile/DMA assumes INT13 drive number == legacy IDE slot
+     * (drive&2 = bus).  False whenever the BIOS maps other controllers
+     * (AHCI/SATA/USB): poking the wrong port burns minutes in DRQ
+     * timeouts, and the anomaly-recovery SRST can reset an ATAPI CD
+     * hosting the running system.  With working EDD, always use it;
+     * without EDD, only probe ports for drives the BIOS says exist. */
+    if (di >= 0 && di < 4 && !has_lba_ext(drive) && drive_present(drive)) {
         if (ide_state[di] == -2) {
+            unsigned long tp = *(volatile unsigned __far *)MK_FP(0, 0x46C);
             ide_state[di] = (signed char)ide_probe(drive);
             if (rt_dbg_enabled()) {
-                fputs(ide_state[di] >= 0 ? "\nIDE: direct taskfile mode\n"
+                fprintf(stdout, "IDEPROBE %02X -> %d ticks=%lu\n", drive,
+                        ide_state[di],
+                        ((*(volatile unsigned __far *)MK_FP(0, 0x46C)) - tp) & 0xFFFFFFUL);
+                fflush(stderr);
+                fputs(ide_state[di] > 0 ? "\nIDE: direct taskfile mode\n"
                                          : "\nIDE: probe declined, EDD mode\n", stdout);
                 fflush(stdout);
             }
         }
-        if (ide_state[di] >= 0) {
+        if (ide_state[di] > 0) {
             if (dma_state == -2) {
                 dma_state = dma_probe() ? 1 : 0;
                 if (rt_dbg_enabled()) {
@@ -584,7 +648,7 @@ static int d_block(int write, unsigned drive, unsigned long lba,
         unsigned off = (unsigned)(lin & 0x0FUL);          /* minimal offset */
         unsigned room = (unsigned)((0x10000UL - (lin & 0xFFFFUL)) / 512UL);
         unsigned n = nsect - done;
-        if (n > room && !(dma_state == 1 && ide_state[(drive - 0x80) & 3] >= 0))
+        if (n > room && !(dma_state == 1 && ide_state[(drive - 0x80) & 3] > 0))
             n = room;                    /* INT13/EDD: don't cross 64 KiB  */
         if (n > 127u)  n = 127u;         /* INT 13h sector-count limit     */
         if (n == 0) { n = 1; }           /* safety (room is >=1 here)      */
@@ -693,19 +757,39 @@ static int d_spawn(const char *prog, const char *a1, const char *a2,
 static unsigned long d_dsize(unsigned drive)
 {
     static unsigned char probe[512];
+    static unsigned long cache[4];
+    static signed char cached[4];
     unsigned seg = FP_SEG((void __far *)probe);
     unsigned off = FP_OFF((void __far *)probe);
     unsigned long lo, hi, mid;
-    if (xfer1_edd(0, drive, 0, 1, seg, off) != 0) return 0;
-    for (hi = 1024UL; hi < 0x80000000UL; hi *= 2)
-        if (xfer1_edd(0, drive, hi, 1, seg, off) != 0) break;
+    unsigned long t0 = *(volatile unsigned __far *)MK_FP(0, 0x46C);
+    int nprobe = 0, nfail = 0;
+    unsigned long rc;
+    int di = (int)drive - 0x80;
+    if (di >= 0 && di < 4 && cached[di])
+        return cache[di];
+    if (xfer1_edd(0, drive, 0, 1, seg, off) != 0) { rc = 0; goto out; }
+    nprobe++;
+    for (hi = 1024UL; hi < 0x80000000UL; hi *= 2) {
+        nprobe++;
+        if (xfer1_edd(0, drive, hi, 1, seg, off) != 0) { nfail++; break; }
+    }
     lo = hi / 2;                              /* lo ok, hi past end */
     while (lo + 1 < hi) {
         mid = lo + (hi - lo) / 2;
+        nprobe++;
         if (xfer1_edd(0, drive, mid, 1, seg, off) == 0) lo = mid;
-        else hi = mid;
+        else { hi = mid; nfail++; }
     }
-    return hi;                                /* first unreadable = count */
+    rc = hi;
+out:
+    if (rt_dbg_enabled())
+        fprintf(stdout, "DSIZE %02X probes=%d fails=%d ticks=%lu size=%lu\n",
+                drive, nprobe, nfail,
+                ((*(volatile unsigned __far *)MK_FP(0, 0x46C)) - t0) & 0xFFFFFFUL,
+                rc);
+    if (di >= 0 && di < 4) { cached[di] = 1; cache[di] = rc; }
+    return rc;
 }
 
 /* BIOS text-mode clear screen (INT 10h AH=06h, white on black) */

@@ -949,6 +949,23 @@ static int sink_geom_ntfs(sink_t *s)
         msg(s->api, 215, 0, 0);
         return -1;
     }
+    /* The volume's backup boot sector lives at volume-sector
+     * rd32(v+0x28)+1 (grown by the $MFT extent).  A bogus find_boot latch
+     * (transient bad media read seen once on RZ46G: stream runs taken as
+     * disk-absolute, ~2.1M sectors past their real position) puts it far
+     * past the partition end.  Refuse instead of writing a whole volume
+     * at a garbage offset and reporting success. */
+    {
+        unsigned long vol_sect = rd32(v + 0x28) + 1UL;
+        if (mend && mend * (unsigned long)s->spc + 2UL > vol_sect)
+            vol_sect = mend * (unsigned long)s->spc + 2UL;
+        if (vol_sect > s->part_sect) {
+            DBGF("GEOMBAD skip=%ld part_sect=%lu vol_sect=%lu mend=%lu\n",
+                 s->skip, s->part_sect, vol_sect, mend);
+            msg(s->api, 110, 0, 0);      /* partition too small / bogus */
+            return -1;
+        }
+    }
     /* The stream carries $MFT padded to whole clusters (its DATA runs do),
      * but the on-volume real size need not be cluster-aligned (RS400:
      * 25,835,520 B = 6307.5 clusters). bz570n happened to be exact, so the
@@ -2925,6 +2942,36 @@ int rt_main(int argc, char **argv, const rt_api *api)
         return 10;
     }
     mbr_finalize(api, drive, part_lba);
+    /* Post-restore readback: the scatter is self-consistent only if the
+     * VBR at part_lba actually points at a live $MFT.  One RZ46G run
+     * latched find_boot onto the wrong VBR (transient bad media read on
+     * first cold use of fresh media): MBR, VBR and blobs each looked
+     * valid in isolation but referenced three different bases, and the
+     * recovery "completed" onto an unbootable disk.  Two sector reads
+     * catch every base-mismatch variant: VBR must self-declare its own
+     * start, and its $MFT cluster must hold a FILE record. */
+    if (img_ntfs && part_lba && part_sect) {
+        static unsigned char pc[512];
+        int ok = 0;
+        if (api->bread_(drive, part_lba, pc, 1) == 1 &&
+            memcmp(pc + 3, "NTFS", 4) == 0 &&
+            rd32(pc + 0x1C) == part_lba) {
+            unsigned long mcl = rd32(pc + 0x30);
+            unsigned spc = pc[0x0D];
+            if (spc && spc <= 128 && mcl && mcl < part_sect / spc &&
+                api->bread_(drive, part_lba + mcl * (unsigned long)spc,
+                            pc, 1) == 1 &&
+                memcmp(pc, "FILE", 4) == 0)
+                ok = 1;
+        }
+        if (!ok) {
+            DBGF("POSTCHECK bad part_lba=%lu part_sect=%lu skip=%ld\n",
+                 part_lba, part_sect, sink.skip);
+            msg(api, 300, 0, 0);
+            msg(api, 111, 0, 0);
+            return 11;
+        }
+    }
     {
         mval v[2];
         v[0].kind = 'f'; v[0].s = 0; v[0].n = 0;
