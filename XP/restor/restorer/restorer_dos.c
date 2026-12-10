@@ -787,37 +787,30 @@ static void d_attr(unsigned char attr)
     *(volatile unsigned char __far *)MK_FP(0x0040, 0x0067) = attr;
 }
 
-/* chain-load: read the disk's MBR, copy to 0:0x7C00, jump there.
- * DOS and our own segment state are simply abandoned -- that is the
- * "continue booting" path, so no cleanup is wanted. */
+/* chain-load: verify the disk's MBR is real bootstrap code, then do a
+ * full CPU reset (FFFF:0000) and let the BIOS boot order pick it up.
+ * We deliberately do NOT jump into the MBR in-place: the MBR assumes a
+ * pristine BIOS state (stack at 0:7C00, its own IVT/BDA, INT16/INT19
+ * semantics) and running it under live DOS corrupts COMMAND.COM at
+ * 0x7C00 and cascades into Invalid Opcode crashes ("SVRP MBR: disk
+ * read error" + FreeCOM death, reproduced 2026-12-10). The reset path
+ * is the same one the completion prompt uses and is proven on SeaBIOS
+ * and the VAIO Phoenix BIOS. */
 static unsigned char d_bootrec[512];
 static int d_boot(unsigned drive)
 {
     int i;
-    volatile unsigned char __far *dst;
     if (d_bread(drive, 0, d_bootrec, 1) != 1) return -1;
     if (d_bootrec[510] != 0x55 || d_bootrec[511] != 0xAA) return -1;
     /* signature alone is not enough: data disks carry MBRs with an empty
-     * code area (partition table only) -- jumping there executes zeros.
-     * Require at least one nonzero bootstrap instruction byte; 440..445 is
-     * the disk-signature/unused area, NOT code (bdata.img has a signature
-     * there and nothing else, and jumped-to it executed garbage). */
+     * code area (partition table only) -- resetting to those just re-enters
+     * the menu. Require at least one nonzero bootstrap instruction byte;
+     * 440..445 is the disk-signature/unused area, NOT code (bdata.img has
+     * a signature there and nothing else). */
     for (i = 0; i < 440 && !d_bootrec[i]; i++)
         ;
     if (i == 440) return -1;
-    dst = (volatile unsigned char __far *)MK_FP(0, 0x7C00);
-    for (i = 0; i < 512; i++) dst[i] = d_bootrec[i];
-    _asm {
-        cli
-        xor ax,ax
-        mov es,ax
-        mov ds,ax
-        mov ss,ax
-        mov sp,0x600
-        push ax
-        push 0x7C00
-        retf
-    }
+    d_reset();
     return 0;   /* unreachable */
 }
 
