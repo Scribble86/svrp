@@ -1,8 +1,4 @@
-# Sony VAIO Recovery Patcher (SVRP)
-![GitHub release (latest by date)](https://img.shields.io/github/v/release/vir0z4/svrp)
-![GitHub all releases](https://img.shields.io/github/downloads/vir0z4/svrp/total)
-![GitHub issues](https://img.shields.io/github/issues/vir0z4/svrp)
-![GitHub](https://img.shields.io/github/license/vir0z4/svrp)
+# Sony VAIO Recovery Program (SVRP)
 
 SVRP unlocks Sony VAIO recoveries so they can run on a VAIO other than the exact unit
 they were made for. For Vista/7/8 that means **patching the media to bypass Sony's
