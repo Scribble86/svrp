@@ -19,3 +19,13 @@ clean_up/
 .*.swp
 .*.kate-swp
 .DS_Store
+
+# restor CD build intermediates
+XP/restor/cd/boot/
+XP/restor/cd/cdroot/
+XP/restor/cd/build_autoexec.bat
+XP/restor/cd/build_config.sys
+XP/restor/out/
+XP/restor/mkentfs/build_dos/
+XP/restor/restorer/build_rm/
+devel/

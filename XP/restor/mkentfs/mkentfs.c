@@ -65,7 +65,7 @@ typedef unsigned long long u64;
 #include "attrdef_gen.h"   /* attrdef_ntfs3x[2560]: $AttrDef content */
 #include "secure_gen.h"    /* $Secure tables verbatim from reference (LCN 3144) */
 #include "boot_gen.h"      /* genuine XP NTFS PBR bootstrap (mkntfs ships a stub!) */
-#include "../../srx7/restorer/mbr_gen.h" /* svrp_mbr[]: SVRP MBR loader,
+#include "../restorer/mbr_gen.h" /* svrp_mbr[]: SVRP MBR loader,
                                             shared with the restorer (mbr/svrpmbr.S) */
 
 /* system file record numbers (reference layout) */

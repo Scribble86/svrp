@@ -88,11 +88,20 @@ nosig:
 fail:
         lodsb
         testb   %al, %al
-        jz      halt
+        jz      reboot
         movb    $0x0E, %ah
         movw    $0x0007, %bx
         int     $0x10
         jmp     fail
+reboot:
+        /* Never hlt here: when chain-loaded from DOS (restorer option 5)
+         * the IVT still points at live DOS handlers and a halt loop
+         * cascades into Invalid Opcode crashes. Wait for a key, then
+         * INT 19 (BIOS bootstrap: retries boot order, clean under both
+         * BIOS boot and the DOS chain-load path). */
+        xorb    %ah, %ah
+        int     $0x16
+        int     $0x19
 halt:
         hlt
         jmp     halt

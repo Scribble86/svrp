@@ -54,8 +54,34 @@ static int has_lba_ext(unsigned drive)
     r.x.bx = 0x55AA;
     r.h.dl = (unsigned char)drive;
     int86(0x13, &r, &r);
-    /* EDD present iff CF=0 and BX flipped to 0xAA55 (don't gate on AH). */
-    lba_ext[idx] = (!r.x.cflag && r.x.bx == 0xAA55) ? 1 : 0;
+    if (!r.x.cflag && r.x.bx == 0xAA55) {
+        lba_ext[idx] = 1;
+        return 1;
+    }
+    /* AH=41 says no, but some BIOSes (SeaBIOS on non-IDE-mapped drives)
+     * still implement AH=42/43 for the drive without advertising it.
+     * Ask directly: one EDD read of LBA 0 into scratch.  This decides
+     * the whole transfer-path question, so a false negative here costs
+     * minutes of raw-taskfile timeouts on the wrong bus. */
+    {
+        static unsigned char dap[16], scratch[512];
+        struct SREGS ss;
+        dap[0] = 0x10; dap[1] = 0; dap[2] = 1; dap[3] = 0;
+        dap[4] = FP_OFF((void __far *)scratch);
+        dap[5] = FP_OFF((void __far *)scratch) >> 8;
+        dap[6] = FP_SEG((void __far *)scratch);
+        dap[7] = FP_SEG((void __far *)scratch) >> 8;
+        dap[8] = dap[9] = dap[10] = dap[11] = 0;
+        dap[12] = dap[13] = dap[14] = dap[15] = 0;
+        segread(&ss);
+        r.x.ax = 0x4200;
+        r.x.cx = 0;
+        r.x.si = FP_OFF((void __far *)dap);
+        ss.ds  = FP_SEG((void __far *)dap);
+        r.h.dl = (unsigned char)drive;
+        int86x(0x13, &r, &r, &ss);
+        lba_ext[idx] = r.x.cflag ? 0 : 1;
+    }
     return lba_ext[idx];
 }
 
@@ -175,6 +201,22 @@ static void ide_insd(unsigned port, unsigned s, unsigned o, unsigned n)
 }
 
 static int dma_fail_why = 0;
+
+/* ATA software reset on the bus owning `base` (SRST via the alternate
+ * control register).  Clears any pending command/DRQ state -- after
+ * reading (or partially draining) IDENTIFY data, QEMU leaves a device
+ * that ignores every subsequent command until reset. */
+static void ide_srst(unsigned base)
+{
+    unsigned ctl = (base == 0x170u) ? 0x376u : 0x3F6u;
+    unsigned long k;
+    outb_(ctl, 0x04);
+    for (k = 0; k < 200u; k++) inb_(base + 7);
+    outb_(ctl, 0x00);
+    for (k = 0; k < 3000000UL && (inb_(base + 7) & 0x80); k++)
+        ;
+}
+
 static int ide_probe(unsigned drive)         /* 1 ok, 0 use EDD */
 {
     unsigned base = (drive & 2) ? 0x170u : 0x1F0u;
@@ -214,12 +256,25 @@ static int ide_probe(unsigned drive)         /* 1 ok, 0 use EDD */
     /* after draining 256 words QEMU clears DRQ itself (status 0x50);
        do NOT send further commands here — an unimplemented opcode
        corrupts the drive state */
-    if (w[0] & 0x8000) return 0;                              /* not ATA */
-    {
-        unsigned long max28 = ((unsigned long)w[61] << 16) | w[60];
-        if (max28 && max28 < 0x0FFFFFFFUL)
-            return 0;    /* drive wants 48-bit for our sizes: EDD handles it */
+    if (w[0] & 0x8000) { ide_srst(base); return 0; }          /* not ATA */
+    /* A floating/empty port answers IDENTIFY with all zeros: config 0 and
+     * no sector count.  A real ATA disk always reports a geometry or a
+     * sector count.  Accepting the zeros used to send SATA-VM drives into
+     * 160s of DMA timeouts against an empty bus. */
+    if (!(w[0] & 0x7FFFu) && !w[55] && !w[57] && !w[60] && !w[61]) {
+        ide_srst(base);
+        return 0;
     }
+    {
+        /* 48-bit-only drives report no 28-bit capacity (w60/61) and no
+         * CHS (w54/57); our taskfile path is 28-bit, so those go to EDD.
+         * A drive reporting a REAL 28-bit max (even a small VM disk) is
+         * fine -- per-transfer bounds in ide_xfer catch overruns.  The
+         * old test (max28 < 0x0FFFFFFF -> EDD) rejected every QEMU VM
+         * disk and cost ~30x write throughput on the IDE bus. */
+        if (!w[60] && !w[61] && !w[57]) { ide_srst(base); return 0; }
+    }
+    ide_srst(base);
     return 1;
 }
 
@@ -499,20 +554,63 @@ static int xfer1_edd(int write, unsigned drive, unsigned long lba,
     }
 }
 
+/* Drive presence via INT13 AH=15 (disk change status) -- completely
+ * harmless to every device.  This must gate the raw-taskfile probe:
+ * poking ports for an ABSENT drive number hits whatever really sits on
+ * that bus (an ATAPI CD-ROM hosting the running system, in practice),
+ * and the probe can then "succeed" against it with catastrophic
+ * results (DMA attempts + SRST reset storms against the CD). */
+static int drive_present(unsigned drive)
+{
+    union REGS r;
+    struct SREGS s;
+    static unsigned char dcb;
+    static signed char pres[4] = { -2, -2, -2, -2 };
+    int di = (int)drive - 0x80;
+    if (di < 0 || di >= 4)
+        return 1;
+    if (pres[di] >= 0)
+        return pres[di];
+    segread(&s);
+    r.h.ah = 0x15;
+    r.x.dx = drive;
+    r.x.di = FP_OFF(&dcb);
+    s.es = FP_SEG(&dcb);
+    int86x(0x13, &r, &r, &s);
+    pres[di] = r.x.cflag ? 0 : 1;
+    return pres[di];
+}
+
 static int xfer1(int write, unsigned drive, unsigned long lba,
                  unsigned n, unsigned seg, unsigned off)
 {
     int di = (int)drive - 0x80;
-    if (di >= 0 && di < 4) {
+    /* Raw taskfile/DMA assumes INT13 drive number == legacy IDE slot
+     * (drive&2 = bus).  Guards: drive_present() (INT13 AH=15) keeps us
+     * from poking a port for an ABSENT drive number -- with an ATAPI CD
+     * really on that bus, a bogus probe success led to DMA attempts,
+     * timeout storms and SRST resets of the drive hosting the running
+     * system (rz-usb option-2 crash, 2026-12-10); ide_probe itself
+     * rejects ATAPI signatures, floating-bus zeros, and SRSTs the port
+     * after any IDENTIFY read so no pending-command state can wedge
+     * QEMU.  EDD availability is NOT a usable gate: SeaBIOS reports it
+     * for every drive, and SeaBIOS per-sector PIO on IDE is ~30x
+     * slower than this path. */
+    if (di >= 0 && di < 4 && drive_present(drive)) {
         if (ide_state[di] == -2) {
+            unsigned long tp = *(volatile unsigned __far *)MK_FP(0, 0x46C);
             ide_state[di] = (signed char)ide_probe(drive);
             if (rt_dbg_enabled()) {
-                fputs(ide_state[di] >= 0 ? "\nIDE: direct taskfile mode\n"
+                fprintf(stdout, "IDEPROBE %02X -> %d ticks=%lu\n", drive,
+                        ide_state[di],
+                        ((*(volatile unsigned __far *)MK_FP(0, 0x46C)) - tp) & 0xFFFFFFUL);
+                fflush(stderr);
+                fputs(ide_state[di] > 0 ? "\nIDE: direct taskfile mode\n"
                                          : "\nIDE: probe declined, EDD mode\n", stdout);
                 fflush(stdout);
             }
         }
-        if (ide_state[di] >= 0) {
+        if (ide_state[di] > 0) {
             if (dma_state == -2) {
                 dma_state = dma_probe() ? 1 : 0;
                 if (rt_dbg_enabled()) {
@@ -584,7 +682,7 @@ static int d_block(int write, unsigned drive, unsigned long lba,
         unsigned off = (unsigned)(lin & 0x0FUL);          /* minimal offset */
         unsigned room = (unsigned)((0x10000UL - (lin & 0xFFFFUL)) / 512UL);
         unsigned n = nsect - done;
-        if (n > room && !(dma_state == 1 && ide_state[(drive - 0x80) & 3] >= 0))
+        if (n > room && !(dma_state == 1 && ide_state[(drive - 0x80) & 3] > 0))
             n = room;                    /* INT13/EDD: don't cross 64 KiB  */
         if (n > 127u)  n = 127u;         /* INT 13h sector-count limit     */
         if (n == 0) { n = 1; }           /* safety (room is >=1 here)      */
@@ -693,19 +791,39 @@ static int d_spawn(const char *prog, const char *a1, const char *a2,
 static unsigned long d_dsize(unsigned drive)
 {
     static unsigned char probe[512];
+    static unsigned long cache[4];
+    static signed char cached[4];
     unsigned seg = FP_SEG((void __far *)probe);
     unsigned off = FP_OFF((void __far *)probe);
     unsigned long lo, hi, mid;
-    if (xfer1_edd(0, drive, 0, 1, seg, off) != 0) return 0;
-    for (hi = 1024UL; hi < 0x80000000UL; hi *= 2)
-        if (xfer1_edd(0, drive, hi, 1, seg, off) != 0) break;
+    unsigned long t0 = *(volatile unsigned __far *)MK_FP(0, 0x46C);
+    int nprobe = 0, nfail = 0;
+    unsigned long rc;
+    int di = (int)drive - 0x80;
+    if (di >= 0 && di < 4 && cached[di])
+        return cache[di];
+    if (xfer1_edd(0, drive, 0, 1, seg, off) != 0) { rc = 0; goto out; }
+    nprobe++;
+    for (hi = 1024UL; hi < 0x80000000UL; hi *= 2) {
+        nprobe++;
+        if (xfer1_edd(0, drive, hi, 1, seg, off) != 0) { nfail++; break; }
+    }
     lo = hi / 2;                              /* lo ok, hi past end */
     while (lo + 1 < hi) {
         mid = lo + (hi - lo) / 2;
+        nprobe++;
         if (xfer1_edd(0, drive, mid, 1, seg, off) == 0) lo = mid;
-        else hi = mid;
+        else { hi = mid; nfail++; }
     }
-    return hi;                                /* first unreadable = count */
+    rc = hi;
+out:
+    if (rt_dbg_enabled())
+        fprintf(stdout, "DSIZE %02X probes=%d fails=%d ticks=%lu size=%lu\n",
+                drive, nprobe, nfail,
+                ((*(volatile unsigned __far *)MK_FP(0, 0x46C)) - t0) & 0xFFFFFFUL,
+                rc);
+    if (di >= 0 && di < 4) { cached[di] = 1; cache[di] = rc; }
+    return rc;
 }
 
 /* BIOS text-mode clear screen (INT 10h AH=06h, white on black) */
@@ -787,37 +905,30 @@ static void d_attr(unsigned char attr)
     *(volatile unsigned char __far *)MK_FP(0x0040, 0x0067) = attr;
 }
 
-/* chain-load: read the disk's MBR, copy to 0:0x7C00, jump there.
- * DOS and our own segment state are simply abandoned -- that is the
- * "continue booting" path, so no cleanup is wanted. */
+/* chain-load: verify the disk's MBR is real bootstrap code, then do a
+ * full CPU reset (FFFF:0000) and let the BIOS boot order pick it up.
+ * We deliberately do NOT jump into the MBR in-place: the MBR assumes a
+ * pristine BIOS state (stack at 0:7C00, its own IVT/BDA, INT16/INT19
+ * semantics) and running it under live DOS corrupts COMMAND.COM at
+ * 0x7C00 and cascades into Invalid Opcode crashes ("SVRP MBR: disk
+ * read error" + FreeCOM death, reproduced 2026-12-10). The reset path
+ * is the same one the completion prompt uses and is proven on SeaBIOS
+ * and the VAIO Phoenix BIOS. */
 static unsigned char d_bootrec[512];
 static int d_boot(unsigned drive)
 {
     int i;
-    volatile unsigned char __far *dst;
     if (d_bread(drive, 0, d_bootrec, 1) != 1) return -1;
     if (d_bootrec[510] != 0x55 || d_bootrec[511] != 0xAA) return -1;
     /* signature alone is not enough: data disks carry MBRs with an empty
-     * code area (partition table only) -- jumping there executes zeros.
-     * Require at least one nonzero bootstrap instruction byte; 440..445 is
-     * the disk-signature/unused area, NOT code (bdata.img has a signature
-     * there and nothing else, and jumped-to it executed garbage). */
+     * code area (partition table only) -- resetting to those just re-enters
+     * the menu. Require at least one nonzero bootstrap instruction byte;
+     * 440..445 is the disk-signature/unused area, NOT code (bdata.img has
+     * a signature there and nothing else). */
     for (i = 0; i < 440 && !d_bootrec[i]; i++)
         ;
     if (i == 440) return -1;
-    dst = (volatile unsigned char __far *)MK_FP(0, 0x7C00);
-    for (i = 0; i < 512; i++) dst[i] = d_bootrec[i];
-    _asm {
-        cli
-        xor ax,ax
-        mov es,ax
-        mov ds,ax
-        mov ss,ax
-        mov sp,0x600
-        push ax
-        push 0x7C00
-        retf
-    }
+    d_reset();
     return 0;   /* unreachable */
 }
 
